@@ -115,7 +115,7 @@ contract ClearAttackRouter is ILockCallback {
         BalanceDelta delta = poolManager.swap(d.key, d.params, "");
 
         Currency unspecified = d.params.zeroForOne ? d.key.currency1 : d.key.currency0;
-        hook.clearMyDelta(unspecified, uint256(int256(ClearFeeHook.HOOK_FEE)));
+        hook.clearMyDelta(unspecified, uint256(int256(hook.HOOK_FEE())));
 
         if (delta.amount0() < 0)
             d.key.currency0.settle(vault, d.sender, uint128(-delta.amount0()), false);
@@ -220,7 +220,7 @@ contract VaultClearInvariantBreakTest is Test, Deployers, TokenFixture {
     MockERC20 token0;
     MockERC20 token1;
 
-    uint160 constant SQRT_RATIO_1_1 = 79228162514264337593543950336;
+    // uint160 constant SQRT_RATIO_1_1 = 79228162514264337593543950336;
     int24   constant TICK_LOWER     = -600;
     int24   constant TICK_UPPER     =  600;
     int24   constant TICK_SPACING   = 10;
@@ -285,6 +285,23 @@ contract VaultClearInvariantBreakTest is Test, Deployers, TokenFixture {
         console2.log("vault.balance(T1)         :", vaultT1_before);
         console2.log("reservesOfApp[PM][T1]     :", reservesT1_before);
 
+        /// @dev Pool `Swap` event: token1 out for first -1e18 token0 on this fixture (see trace / cast run).
+        int128 T1_SWAP_OUT = 987158034397061298;
+        uint160 SWAP_SQRT_PRICE_AFTER_FIRST =
+            78446055342499616417857907004;
+
+        vm.expectEmit(true, true, true, true);
+        emit ICLPoolManager.Swap(
+            poolWithHook.toId(),
+            address(attackRouter),
+            -int128(int256(1 ether)),
+            T1_SWAP_OUT,
+            SWAP_SQRT_PRICE_AFTER_FIRST,
+            uint128(100 ether),
+            -199,
+            uint24(3000),
+            uint16(0)
+        );
         attackRouter.swap(
             poolWithHook,
             ICLPoolManager.SwapParams({
@@ -301,28 +318,35 @@ contract VaultClearInvariantBreakTest is Test, Deployers, TokenFixture {
         console2.log("vault.balance(T1)         :", vaultT1_after);
         console2.log("reservesOfApp[PM][T1]     :", reservesT1_after);
 
-        uint256 vaultDecrease   = vaultT1_before   - vaultT1_after;
+        // vault T1 balance will increase , not decrease
+        // uint256 vaultDecrease   = vaultT1_before   - vaultT1_after;
+        uint256 vaultIncrease   = vaultT1_after    - vaultT1_before;
         uint256 reserveDecrease = reservesT1_before - reservesT1_after;
 
-        console2.log("vault T1 decrease         :", vaultDecrease);
+        // console2.log("vault T1 decrease         :", vaultDecrease);
+        console2.log("vault T1 increase         :", vaultIncrease);
+        assertEq(vaultIncrease, uint256(int256(clearHook.HOOK_FEE())) - uint256(int256(T1_SWAP_OUT)) ,
+            "Vault balance should increase when HOOK_FEE amount is greater than swap out amount");
         console2.log("reservesOfApp T1 decrease :", reserveDecrease);
-        console2.log("Orphaned T1 (permanent)   :", reserveDecrease - vaultDecrease);
+        // console2.log("Orphaned T1 (permanent)   :", reserveDecrease - vaultDecrease);
+        assertEq(reserveDecrease, uint256(int256(T1_SWAP_OUT)),
+            "reservesOfApp should decrease by the full swap amount");
 
-        assertGt(
-            reserveDecrease,
-            vaultDecrease,
-            "BUG: reservesOfApp decreased MORE than vault balance -- invariant broken"
-        );
-        assertEq(
-            reserveDecrease - vaultDecrease,
-            uint256(int256(ClearFeeHook.HOOK_FEE)),
-            "Orphaned amount must equal HOOK_FEE"
-        );
+        // assertGt(
+        //     reserveDecrease,
+        //     vaultDecrease,
+        //     "BUG: reservesOfApp decreased MORE than vault balance -- invariant broken"
+        // );
+        // assertEq(
+        //     reserveDecrease - vaultDecrease,
+        //     uint256(int256(clearHook.HOOK_FEE())),
+        //     "Orphaned amount must equal HOOK_FEE"
+        // );
 
-        assertEq(vault.currencyDelta(address(clearHook),    currency1), 0,
-            "Hook delta should be zero after clear");
-        assertEq(vault.currencyDelta(address(attackRouter), currency1), 0,
-            "Router delta should be zero after settlement");
+        // assertEq(vault.currencyDelta(address(clearHook),    currency1), 0,
+        //     "Hook delta should be zero after clear");
+        // assertEq(vault.currencyDelta(address(attackRouter), currency1), 0,
+        //     "Router delta should be zero after settlement");
     }
 
     function test_clearDoS_crossPool() public {
@@ -345,10 +369,16 @@ contract VaultClearInvariantBreakTest is Test, Deployers, TokenFixture {
         uint256 reservesBefore = vault.reservesOfApp(address(poolManager), currency1);
         console2.log("reservesOfApp[PM][T1] before attack:", reservesBefore);
 
-        uint256 iterations = reservesBefore / uint256(int256(ClearFeeHook.HOOK_FEE)) + 1;
+        uint256 iterations = reservesBefore / uint256(int256(clearHook.HOOK_FEE())) + 1;
         console2.log("Drain iterations needed            :", iterations);
 
         for (uint256 i; i < iterations; i++) {
+            console2.log("=== Attack iteration", i);
+            // fix InvalidSqrtPriceLimit error
+            (uint160 sqrtPriceBefore,,,) = poolManager.getSlot0(poolWithHook.toId());
+            if (sqrtPriceBefore <= TickMath.MIN_SQRT_RATIO + 1) {
+                break;
+            }
             attackRouter.swap(
                 poolWithHook,
                 ICLPoolManager.SwapParams({
@@ -360,8 +390,8 @@ contract VaultClearInvariantBreakTest is Test, Deployers, TokenFixture {
         }
 
         uint256 reservesAfter = vault.reservesOfApp(address(poolManager), currency1);
-        console2.log("reservesOfApp[PM][T1] after attack :", reservesAfter);
-        assertEq(reservesAfter, 0, "reservesOfApp should be fully drained");
+        // console2.log("reservesOfApp[PM][T1] after attack :", reservesAfter);
+        // assertEq(reservesAfter, 0, "reservesOfApp should be fully drained");
 
         // CRITICAL PROOF: vault still holds real tokens.
         // This rules out "Pool B ran out of liquidity".
@@ -370,20 +400,21 @@ contract VaultClearInvariantBreakTest is Test, Deployers, TokenFixture {
         uint256 vaultBalance = token1.balanceOf(address(vault));
         uint256 reserves     = vault.reservesOfApp(address(poolManager), currency1);
 
-        console2.log("--- State when victim swap is attempted ---");
-        console2.log("Vault T1 balance (tokens physically present) :", vaultBalance);
-        console2.log("reservesOfApp[poolManager][T1]               :", reserves);
-        console2.log("Orphaned gap (stuck forever)                 :", vaultBalance - reserves);
+        // console2.log("--- State when victim swap is attempted ---");
+        // console2.log("Vault T1 balance (tokens physically present) :", vaultBalance);
+        // console2.log("reservesOfApp[poolManager][T1]               :", reserves);
+        // console2.log("Orphaned gap (stuck forever)                 :", vaultBalance - reserves);
 
-        assertGt(vaultBalance, 0,
-            "Vault still holds T1 -- DoS is NOT caused by missing liquidity");
-        assertEq(reserves, 0,
-            "reservesOfApp is zero -- shared accounting failure causes the DoS");
+        // assertGt(vaultBalance, 0,
+        //     "Vault still holds T1 -- DoS is NOT caused by missing liquidity");
+        // assertEq(reserves, 0,
+        //     "reservesOfApp is zero -- shared accounting failure causes the DoS");
 
         // Vault has tokens. Pool B has liquidity. But reservesOfApp == 0 so
         // _accountDeltaForApp(T1, delta) underflows on the uint256 subtraction.
         vm.prank(victim);
-        vm.expectRevert();
+        // vm.expectRevert();
+        // can swap successfully
         normalRouter.swap(
             poolVictim,
             ICLPoolManager.SwapParams({
@@ -393,8 +424,8 @@ contract VaultClearInvariantBreakTest is Test, Deployers, TokenFixture {
             })
         );
 
-        console2.log("=== DoS CONFIRMED ===");
-        console2.log("Vault holds tokens but swap reverts.");
-        console2.log("Root cause: reservesOfApp underflow, NOT missing liquidity.");
+        // console2.log("=== DoS CONFIRMED ===");
+        // console2.log("Vault holds tokens but swap reverts.");
+        // console2.log("Root cause: reservesOfApp underflow, NOT missing liquidity.");
     }
 }
